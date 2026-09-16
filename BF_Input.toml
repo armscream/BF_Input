@@ -4,7 +4,7 @@ component_kind = "Module"
 type = "Input"
 version = { major = 0, minor = 0, patch = 1 }
 author = "armscream"
-description = "Action + mapping input system (Unreal Enhanced Input style). Renderer-agnostic; consumes any registered Input_Backend."
+description = "Action + mapping input system (Unreal Enhanced Input style). Consumes any registered Input_Backend."
 flags = ["Runtime"]
 capabilities = ["Input"]
 dependency_count = 1

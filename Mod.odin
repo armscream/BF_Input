@@ -34,7 +34,7 @@ IDENTITY :: Core.Lib_Descriptor {
 	name             = "BF_Input",
 	version          = Core.Version{0, 0, 1},
 	author           = "armscream",
-	description      = "Action + mapping input system (Unreal Enhanced Input style). Renderer-agnostic; consumes any registered Input_Backend.",
+	description      = "Action + mapping input system (Unreal Enhanced Input style). Consumes any registered Input_Backend.",
 	component_kind   = .Module,
 	type             = .Input,
 	flags            = {.Runtime},
