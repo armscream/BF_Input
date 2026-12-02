@@ -1,26 +1,12 @@
 // BF_Input/Mod.odin
 //
-// Input module. Provides an Unreal Enhanced Input-style action + mapping
-// system. Gameplay code reads named Input_Action values; the mapping
-// system resolves raw SDL events through composable modifiers and
-// triggers into final action values.
+// Action + mapping input module (Unreal Enhanced Input style). Consumes any
+// registered Input_Backend and exposes BF_Input.Player / BF_Input.Action_State /
+// BF_Input.Mapping_Save services plus the BF_Input.Update system.
 //
-// Raw input comes from an Input_Backend service. The default backend
-// is BF_SDL3_GPU which polls SDL3 events. Alternative backends (Win32
-// raw input, Steam Input, OpenXR) implement the same service.
-//
-// The module exposes:
-//   BF_Input.Player          service   - Local_Player_Input array
-//   BF_Input.Action_State    service   - current Input_Action_State table
-//   BF_Input.Mapping_Save    service   - JSON save/load of mappings
-//
-// DAG systems registered:
-//   BF_Input.PollEvents      .PreTick  - drains backend events into queue
-//   BF_Input.ResolveActions  .PreTick  - walks active contexts, writes state
-//
-// Mapping contexts are owned by the Local_Player_Input, not by the
-// module - the module just owns the registry of contexts and the
-// action-state table that all players share.
+// Poll and resolve are one system on purpose: the DAG only serialises
+// same-stage systems on a declared resource conflict, and the event queue /
+// action-state table are module-private.
 
 package BF_Input
 
@@ -71,12 +57,8 @@ when #config(BUILDING_BF_INPUT_DLL, false) {
 
 @(private)
 Input_Quit_State :: struct {
-	// close_window: a .Quit raw event arrived from the backend (the
-	// user pressed the window close button, OS sent terminate, ...).
-	close_window: bool,
-	// engine_shutdown: gameplay code asked for a graceful shutdown via
-	// input_request_engine_shutdown (e.g. main-menu "Quit" button).
-	engine_shutdown: bool,
+	close_window:    bool, // .Quit event from the backend
+	engine_shutdown: bool, // input_request_engine_shutdown
 }
 
 @(private)
@@ -93,16 +75,10 @@ MODULE_STATE :: struct {
 @(private)
 MODULE_STATE_VALUE := MODULE_STATE{}
 
-// ===========================================================================
-//* Lifecycle
-// ===========================================================================
-
 module_load :: proc(ctx: ^Core.Lib_Context) -> bool {
 	_ = ctx
-	// Each DLL has its own copy of `context.logger` (Odin duplicates
-	// package globals per DLL). Create one so the rest of BF_Input's
-	// log calls write to the engine's stdout console alongside every
-	// other module.
+	// Each DLL has its own copy of `context.logger` (Odin duplicates package
+	// globals per DLL). Create one so BF_Input logs to the engine console.
 	context.logger = log.create_console_logger()
 	log.info("[BF_Input] loaded")
 	return true
@@ -115,9 +91,8 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 	if reg := core_service_registry(ctx); reg != nil {
 		MODULE_STATE_VALUE.service_reg = reg
 
-		// Look up the input backend. The default backend is provided
-		// by BF_SDL3_GPU; if it isn't loaded yet, BF_Input still
-		// initialises but the per-frame systems are no-ops.
+		// Backend may not be loaded yet; the per-frame systems become no-ops
+		// until it is.
 		handle, found := Core.service_find(reg, INPUT_BACKEND_SERVICE_NAME)
 		if found {
 			raw := Core.service_get(reg, handle)
@@ -126,15 +101,13 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 	}
 
 	input_runtime_init(&MODULE_STATE_VALUE.runtime, MODULE_STATE_VALUE.allocator)
-
-	// Register the three services gameplay code consumes:
-	//   BF_Input.Player         - Local_Player_Input array
-	//   BF_Input.Action_State   - shared input-action table
-	//   BF_Input.Mapping_Save   - JSON save/load
 	register_input_services(ctx, &MODULE_STATE_VALUE)
 
-	// Register the engine-quit provider. The run loop polls this once
-	// per frame and exits when it returns true.
+	if !register_systems(ctx) {
+		log.warn("[BF_Input] DAG system registration skipped")
+	}
+
+	// The run loop polls this once per frame and exits when it returns true.
 	Core.engine_register_quit_provider("BF_Input.Quit", input_quit_poll)
 
 	log.infof("[BF_Input] registered (backend=%v)", MODULE_STATE_VALUE.backend != nil)
@@ -160,22 +133,15 @@ module_unload :: proc(ctx: ^Core.Lib_Context) {
 	log.info("[BF_Input] unloaded")
 }
 
-// ===========================================================================
-//* Public accessors (used by gameplay code via the SDK).
-// ===========================================================================
-
-// input_request_engine_shutdown asks the engine to exit on the next
-// frame boundary. Gameplay code calls this from an "Exit" menu, a quit
-// hotkey mapping, or any flow that wants a graceful shutdown.
+// input_request_engine_shutdown asks the engine to exit on the next frame
+// boundary (e.g. a main-menu "Quit" button).
 input_request_engine_shutdown :: proc() {
 	if !MODULE_STATE_VALUE.initialized do return
 	MODULE_STATE_VALUE.quit.engine_shutdown = true
 }
 
-// input_quit_poll is registered with Core.engine_register_quit_provider.
-// Returns true if either a window-close was received from the backend
-// or input_request_engine_shutdown was called. The flags are latched -
-// the engine exits the run loop the first frame they fire.
+// input_quit_poll reports either a backend window-close or a requested
+// graceful shutdown. Both flags are latched for the process lifetime.
 @(private)
 input_quit_poll :: proc() -> bool {
 	if !MODULE_STATE_VALUE.initialized do return false
@@ -202,93 +168,112 @@ input_pop_context :: proc(player_index: int, ctx: ^Input_Mapping_Context) {
 	input_runtime_pop_context(&MODULE_STATE_VALUE.runtime, player_index, ctx)
 }
 
-// ===========================================================================
-//* System registration
-// ===========================================================================
-
 @(private)
-register_systems :: proc() {
-	Core.engine_register_system(
-		"BF_Input.PollEvents",
-		poll_events_step,
-		Core.System_Info{stage = .PreUpdate},
-	)
-	Core.engine_register_system(
-		"BF_Input.ResolveActions",
-		resolve_actions_step,
-		Core.System_Info{stage = .PreUpdate},
-	)
+register_systems :: proc(ctx: ^Core.Lib_Context) -> bool {
+	api := component_registration_api(ctx)
+	if api == nil {
+		log.error("[BF_Input] component_registration interface unavailable")
+		return false
+	}
+	registration := Core.System_Registration {
+		name    = "BF_Input.Update",
+		execute = input_update_step,
+		info    = Core.System_Info{stage = .PreUpdate},
+	}
+	if !api.add_system(ctx, registration) {
+		log.errorf("[BF_Input] failed to register %s", registration.name)
+		return false
+	}
+	return true
 }
 
-// poll_events_step drains the input backend into the event queue.
+// Drains the backend then resolves every action. The two halves must stay
+// ordered: resolve consumes the queue that poll fills.
+@(private)
+input_update_step :: proc(raw_ctx: rawptr) {
+	input_game_begin_frame()
+	poll_events_step(raw_ctx)
+	if MODULE_STATE_VALUE.initialized {
+		input_runtime_resolve(&MODULE_STATE_VALUE.runtime)
+	}
+}
+
 @(private)
 poll_events_step :: proc(raw_ctx: rawptr) {
 	_ = raw_ctx
-	if !MODULE_STATE_VALUE.initialized do return
-	if MODULE_STATE_VALUE.backend == nil do return
+	if !MODULE_STATE_VALUE.initialized || MODULE_STATE_VALUE.backend == nil do return
 
+	backend := MODULE_STATE_VALUE.backend
 	ev: Raw_Input_Event
-	for MODULE_STATE_VALUE.backend.poll_event(MODULE_STATE_VALUE.backend, &ev) {
-		// A window-close request from the OS is the .Quit event kind.
-		// Latch it on the module so engine_poll_quit reports it next
-		// frame. The raw event is still forwarded to the runtime so
-		// any consumer mapping Quit (e.g. an Exit action) can react.
+	for backend.poll_event(backend, &ev) {
+		// A window-close request arrives as .Quit: latch it but still forward
+		// the event so a mapping can react to it.
 		if ev.kind == .Quit {
 			MODULE_STATE_VALUE.quit.close_window = true
+		}
+		// Mouse events bypass the UI pointer-capture flag so an RMB look starts
+		// even when the press lands on a UI widget that consumes pointer input.
+		#partial switch ev.kind {
+		case .Mouse_Button_Down:
+			input_game_note_mouse_button(ev.binding.id, true)
+		case .Mouse_Button_Up:
+			input_game_note_mouse_button(ev.binding.id, false)
+		case .Mouse_Motion:
+			input_game_note_mouse_motion(ev.value.vec2_value.x, ev.value.vec2_value.y)
+		case .Window_Focus_Lost:
+			input_game_reset_mouse()
+			_ = input_game_set_mouse_capture(false)
 		}
 		input_runtime_push_event(&MODULE_STATE_VALUE.runtime, ev)
 	}
 }
 
-// resolve_actions_step walks the active contexts for every player and
-// writes the final Input_Action_State values.
-@(private)
-resolve_actions_step :: proc(raw_ctx: rawptr) {
-	_ = raw_ctx
-	if !MODULE_STATE_VALUE.initialized do return
-	input_runtime_resolve(&MODULE_STATE_VALUE.runtime)
-}
-
-//* Service registration
 @(private)
 register_input_services :: proc(ctx: ^Core.Lib_Context, st: ^MODULE_STATE) {
-	api_raw := Core.lib_context_query(
-		ctx,
-		Core.CORE_LIB_INTERFACE_COMPONENT_REGISTRATION,
-		Core.COMPONENT_REGISTRATION_API_VERSION,
-	)
-	if api_raw == nil {
+	api := component_registration_api(ctx)
+	if api == nil {
 		log.warn("[BF_Input] component_registration interface unavailable; services not registered")
 		return
 	}
-	api := cast(^Core.Component_Registration_API)api_raw
 
-	sreg_player := Core.Service_Registration {
+	api.add_service(ctx, Core.Service_Registration{
 		name     = INPUT_PLAYER_SERVICE_NAME,
 		instance = cast(rawptr)&st.runtime.players,
-		destroy  = nil, // owned by runtime
-	}
-	api.add_service(ctx, sreg_player)
-
-	sreg_state := Core.Service_Registration {
+	})
+	api.add_service(ctx, Core.Service_Registration{
 		name     = INPUT_ACTION_STATE_SERVICE_NAME,
 		instance = cast(rawptr)&st.runtime.action_state,
-		destroy  = nil,
-	}
-	api.add_service(ctx, sreg_state)
+	})
+	game_service := new_input_game_service()
+	api.add_service(ctx, Core.Service_Registration{
+		name     = Core.INPUT_SERVICE_NAME,
+		instance = cast(rawptr)game_service,
+		destroy  = destroy_input_game_service,
+	})
 
 	log.info("[BF_Input] services registered")
 }
 
-//* Internal helpers
+@(private = "file")
+core_interface :: proc(ctx: ^Core.Lib_Context, interface_id: cstring, version: u32) -> rawptr {
+	if ctx == nil do return nil
+	return Core.lib_context_query(ctx, interface_id, version)
+}
+
+@(private = "file")
+component_registration_api :: proc(ctx: ^Core.Lib_Context) -> ^Core.Component_Registration_API {
+	return cast(^Core.Component_Registration_API)core_interface(
+		ctx,
+		Core.CORE_LIB_INTERFACE_COMPONENT_REGISTRATION,
+		Core.COMPONENT_REGISTRATION_API_VERSION,
+	)
+}
+
 @(private = "file")
 core_service_registry :: proc(ctx: ^Core.Lib_Context) -> ^Core.Service_Registry {
-	if ctx == nil do return nil
-	raw := Core.lib_context_query(
+	return cast(^Core.Service_Registry)core_interface(
 		ctx,
 		Core.CORE_LIB_INTERFACE_SERVICE_REGISTRY,
 		Core.SERVICE_REGISTRY_API_VERSION,
 	)
-	if raw == nil do return nil
-	return cast(^Core.Service_Registry)raw
 }
