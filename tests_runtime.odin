@@ -46,7 +46,7 @@ pressed_trigger_tracks_key_level :: proc(t: ^testing.T) {
 	})
 	input_runtime_resolve(&rt)
 
-	raw, has_raw := rt.players[player].raw_held[binding]
+	raw, has_raw := raw_held_get(rt.players[player].raw_held, binding)
 	testing.expect(t, has_raw)
 	if has_raw do testing.expect_value(t, raw.bool_value, true)
 

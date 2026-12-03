@@ -194,7 +194,14 @@ input_update_step :: proc(raw_ctx: rawptr) {
 	input_game_begin_frame()
 	poll_events_step(raw_ctx)
 	if MODULE_STATE_VALUE.initialized {
-		input_runtime_resolve(&MODULE_STATE_VALUE.runtime)
+		dt: f32 = 1.0 / 60.0
+		if raw_ctx != nil {
+			if ctx := cast(^Core.Scheduler_System_Context)raw_ctx;
+			   ctx.frame != nil && ctx.frame.dt > 0 {
+				dt = ctx.frame.dt
+			}
+		}
+		input_runtime_resolve(&MODULE_STATE_VALUE.runtime, dt)
 	}
 }
 
@@ -242,7 +249,9 @@ register_input_services :: proc(ctx: ^Core.Lib_Context, st: ^MODULE_STATE) {
 	})
 	api.add_service(ctx, Core.Service_Registration{
 		name     = INPUT_ACTION_STATE_SERVICE_NAME,
-		instance = cast(rawptr)&st.runtime.action_state,
+		// Dense per-player action state now lives on each player; the service
+		// exposes the player array so consumers can reach `states` directly.
+		instance = cast(rawptr)&st.runtime.players,
 	})
 	game_service := new_input_game_service()
 	api.add_service(ctx, Core.Service_Registration{

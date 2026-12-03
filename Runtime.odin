@@ -1,9 +1,14 @@
 // BF_Input/Runtime.odin
 //
-// Owns the action/context registries, the player array, and the per-player
-// action-state table. The resolver walks each player's active contexts in
+// Owns the action/context registries, the player array, and the dense per-player
+// action-state arrays. The resolver walks each player's active contexts in
 // priority order, evaluates triggers, applies modifiers, and writes the final
 // Input_Action_State values gameplay reads.
+//
+// Action state is dense: every player owns a `states` slice parallel to
+// `actions`, and actions have a dense id. This removes the nested
+// map[int]map[string] table (and the map-header copy/write-back trap) from the
+// per-frame resolver.
 
 package BF_Input
 
@@ -18,10 +23,11 @@ input_runtime_init :: proc(rt: ^Input_Runtime, allocator: runtime.Allocator) {
 	rt.allocator        = allocator
 	rt.actions          = make([dynamic]^Input_Action, allocator)
 	rt.action_by_name   = make(map[string]^Input_Action, allocator)
+	rt.action_ids       = make(map[string]int, allocator)
+	rt.action_id_by_ptr = make(map[^Input_Action]int, allocator)
 	rt.contexts.by_name = make(map[string]^Input_Mapping_Context, allocator)
 	rt.contexts.all     = make([dynamic]^Input_Mapping_Context, allocator)
 	rt.players          = make([dynamic]Local_Player_Input, allocator)
-	rt.action_state     = make(map[int]map[string]Input_Action_State, allocator)
 	queue.init(&rt.backend_drain, allocator = allocator)
 	rt.frame_idx        = 0
 }
@@ -30,17 +36,20 @@ input_runtime_destroy :: proc(rt: ^Input_Runtime) {
 	for &p in rt.players {
 		delete(p.active_contexts)
 		queue.destroy(&p.pending_events)
-		delete(p.raw_held)
+		if p.raw_held != nil {
+			raw_held_destroy(p.raw_held)
+			free(p.raw_held, rt.allocator)
+			p.raw_held = nil
+		}
+		delete(p.states)
 	}
 	delete(rt.players)
 	delete(rt.actions)
 	delete(rt.action_by_name)
+	delete(rt.action_ids)
+	delete(rt.action_id_by_ptr)
 	delete(rt.contexts.by_name)
 	delete(rt.contexts.all)
-	for _, &state_map in rt.action_state {
-		delete(state_map)
-	}
-	delete(rt.action_state)
 	queue.destroy(&rt.backend_drain)
 	rt.frame_idx = 0
 }
@@ -51,22 +60,20 @@ input_register_action :: proc(rt: ^Input_Runtime, action: ^Input_Action) {
 		log.warnf("[BF_Input] action '%s' registered twice; ignoring duplicate", action.name)
 		return
 	}
+
+	id := len(rt.actions)
 	append(&rt.actions, action)
 	rt.action_by_name[action.name] = action
+	rt.action_ids[action.name] = id
+	rt.action_id_by_ptr[action] = id
 
-	// Seed the action-state table for every existing player.
-	for p, pi in rt.players {
-		player_state, ps_ok := rt.action_state[pi]
-		if !ps_ok {
-			player_state = make(map[string]Input_Action_State, rt.allocator)
-		}
-		s := player_state[action.name]
-		s.action   = action
-		s.current  = action.default_value
-		s.previous = action.default_value
-		player_state[action.name] = s
-		// Map headers are copied on lookup; write back so the player sees it.
-		rt.action_state[pi] = player_state
+	// Seed the dense state array for every existing player.
+	for &p in rt.players {
+		append(&p.states, Input_Action_State {
+			action   = action,
+			current  = action.default_value,
+			previous = action.default_value,
+		})
 	}
 }
 
@@ -82,26 +89,25 @@ input_register_context :: proc(rt: ^Input_Runtime, ctx: ^Input_Mapping_Context) 
 
 // The player starts with no active contexts; gameplay pushes them.
 input_add_player :: proc(rt: ^Input_Runtime) -> int {
-	p := Local_Player_Input{
-		player_index    = len(rt.players),
-		active_contexts = make([dynamic]Active_Context_Entry, rt.allocator),
-		raw_held        = make(map[Raw_Input_Binding]Input_Action_Value, rt.allocator),
-	}
-	queue.init(&p.pending_events, allocator = rt.allocator)
-	append(&rt.players, p)
-	idx := len(rt.players) - 1
-
-	state_map := make(map[string]Input_Action_State, rt.allocator)
+	states := make([dynamic]Input_Action_State, 0, len(rt.actions), rt.allocator)
 	for action in rt.actions {
-		state_map[action.name] = Input_Action_State{
+		append(&states, Input_Action_State {
 			action   = action,
 			current  = action.default_value,
 			previous = action.default_value,
-		}
+		})
 	}
-	rt.action_state[idx] = state_map
 
-	return idx
+	p := Local_Player_Input {
+		player_index    = len(rt.players),
+		active_contexts = make([dynamic]Active_Context_Entry, rt.allocator),
+		raw_held        = new(Raw_Held_Table, rt.allocator),
+		states          = states,
+	}
+	raw_held_init(p.raw_held)
+	queue.init(&p.pending_events, allocator = rt.allocator)
+	append(&rt.players, p)
+	return len(rt.players) - 1
 }
 
 @(private = "file")
@@ -144,27 +150,33 @@ input_runtime_get_action :: proc(
 	player_index: int,
 	action_name: string,
 ) -> ^Input_Action_State {
-	m, ok := rt.action_state[player_index]
+	if player_index < 0 || player_index >= len(rt.players) do return nil
+	id, ok := rt.action_ids[action_name]
 	if !ok do return nil
-	if _, exists := m[action_name]; !exists do return nil
-	return &m[action_name]
+	states := &rt.players[player_index].states
+	if id < 0 || id >= len(states^) do return nil
+	return &states[id]
 }
 
 input_runtime_push_event :: proc(rt: ^Input_Runtime, ev: Raw_Input_Event) {
 	queue.push_back(&rt.backend_drain, ev)
 }
 
-input_runtime_resolve :: proc(rt: ^Input_Runtime) {
+// `dt` is the scheduler's real frame delta. It defaults to 1/60 so standalone
+// tests and tooling keep working.
+input_runtime_resolve :: proc(rt: ^Input_Runtime, dt: f32 = 1.0 / 60.0) {
 	rt.frame_idx += 1
+	step := dt
+	if step <= 0 do step = 1.0 / 60.0
 
-	for &p, pi in rt.players {
-		state_map := rt.action_state[pi] or_continue
+	for &p in rt.players {
+		states := p.states
 
 		// Snapshot current -> previous so edges can be computed this frame.
-		for _, &s in state_map {
+		for &s in states {
 			s.previous     = s.current
 			s.triggered    = false
-			s.time_since_triggered += 1.0 / 60.0
+			s.time_since_triggered += step
 		}
 
 		// The shared backend drain is consumed by the first player only; the
@@ -173,7 +185,7 @@ input_runtime_resolve :: proc(rt: ^Input_Runtime) {
 		for _ in 0 ..< ev_count {
 			ev, ok := queue.pop_front_safe(&rt.backend_drain)
 			if !ok do break
-			p.raw_held[ev.binding] = ev.value
+			raw_held_set(p.raw_held, ev.binding, ev.value)
 			queue.push_back(&p.pending_events, ev)
 		}
 
@@ -184,10 +196,10 @@ input_runtime_resolve :: proc(rt: ^Input_Runtime) {
 
 		for ctx_entry in p.active_contexts {
 			for &m in ctx_entry.ctx.mappings {
-				raw, ok := p.raw_held[m.binding]
+				raw, ok := raw_held_get(p.raw_held, m.binding)
 				if !ok do continue
 
-				trigger_result := evaluate_trigger(&m, 1.0 / 60.0)
+				trigger_result := evaluate_trigger(&m, step)
 				if trigger_result == .None do continue
 
 				value := raw
@@ -195,8 +207,9 @@ input_runtime_resolve :: proc(rt: ^Input_Runtime) {
 					value = apply_modifier(mod, value)
 				}
 
-				s, sok := state_map[m.action.name]
-				if !sok do continue
+				id, has_id := rt.action_id_by_ptr[m.action]
+				if !has_id || id < 0 || id >= len(states) do continue
+				s := &states[id]
 				switch m.action.value_type {
 				case .Bool: s.current.bool_value = value.bool_value
 				case .Float: s.current.float_value = value.float_value
@@ -208,13 +221,8 @@ input_runtime_resolve :: proc(rt: ^Input_Runtime) {
 					s.time_since_triggered = 0
 				}
 				s.held_for = m.trigger_state.held_for
-				state_map[m.action.name] = s
 			}
 		}
-
-		// Map headers are copied on lookup; write back so the player sees the
-		// updated entries.
-		rt.action_state[pi] = state_map
 	}
 }
 

@@ -181,23 +181,156 @@ Active_Context_Entry :: struct {
 	applied_priority: i32,
 }
 
+// Bounded, allocation-free open-addressed table: last raw value per binding.
+// Replaces the per-player map so the per-frame resolver never walks hash
+// buckets. Keys pack (source, invert, id) into a u64; slot lookups are a single
+// multiply + mask + linear probe. No deletion is needed (values are only
+// overwritten), so probe termination on an empty slot is correct.
+RAW_HELD_CAPACITY :: 512
+
+Raw_Held_Slot :: struct {
+	key:    u64,
+	value:  Input_Action_Value,
+	filled: bool,
+}
+
+Raw_Held_Table :: struct {
+	slots: [RAW_HELD_CAPACITY]Raw_Held_Slot,
+	count: int,
+}
+
+raw_binding_key :: #force_inline proc(b: Raw_Input_Binding) -> u64 {
+	return (u64(b.source) << 33) | (b.invert ? (u64(1) << 32) : u64(0)) | u64(b.id)
+}
+
+@(private = "file")
+raw_held_probe :: #force_inline proc(key: u64) -> int {
+	h := key * u64(0x9E3779B97F4A7C15)
+	return int((h >> 40) & u64(RAW_HELD_CAPACITY - 1))
+}
+
+raw_held_init :: proc(t: ^Raw_Held_Table) {
+	t^ = {}
+}
+
+raw_held_destroy :: proc(t: ^Raw_Held_Table) {
+	t^ = {}
+}
+
+raw_held_set :: proc(t: ^Raw_Held_Table, b: Raw_Input_Binding, v: Input_Action_Value) {
+	key := raw_binding_key(b)
+	i := raw_held_probe(key)
+	for _ in 0 ..< RAW_HELD_CAPACITY {
+		slot := &t.slots[i]
+		if !slot.filled {
+			slot.key = key
+			slot.value = v
+			slot.filled = true
+			t.count += 1
+			return
+		}
+		if slot.key == key {
+			slot.value = v
+			return
+		}
+		i = (i + 1) & (RAW_HELD_CAPACITY - 1)
+	}
+	// Table full (cannot happen with <capacity/2 distinct held inputs): overwrite
+	// the home slot rather than dropping the value.
+	t.slots[raw_held_probe(key)].value = v
+}
+
+raw_held_get :: proc(t: ^Raw_Held_Table, b: Raw_Input_Binding) -> (Input_Action_Value, bool) {
+	key := raw_binding_key(b)
+	i := raw_held_probe(key)
+	for _ in 0 ..< RAW_HELD_CAPACITY {
+		slot := &t.slots[i]
+		if !slot.filled do return {}, false
+		if slot.key == key do return slot.value, true
+		i = (i + 1) & (RAW_HELD_CAPACITY - 1)
+	}
+	return {}, false
+}
+
 Local_Player_Input :: struct {
 	player_index:    int,
 	active_contexts: [dynamic]Active_Context_Entry,
 	// Per-frame event buffer, drained by the resolver.
 	pending_events:  queue.Queue(Raw_Input_Event),
-	// Last raw value per binding, kept so triggers can detect edges.
-	raw_held:        map[Raw_Input_Binding]Input_Action_Value,
+	// Last raw value per binding, kept so triggers can detect edges. Heap-owned
+	// per player so the dynamic player array stays small.
+	raw_held:        ^Raw_Held_Table,
+	// Dense action state, parallel to Input_Runtime.actions. Indexed by the
+	// action's dense id; no per-frame map lookups or header copies.
+	states:          [dynamic]Input_Action_State,
 }
 
 Input_Runtime :: struct {
 	allocator:      runtime.Allocator,
 	actions:        [dynamic]^Input_Action,
 	action_by_name: map[string]^Input_Action,
+	// Dense action id (index into actions / every player's states).
+	action_ids:     map[string]int,
+	action_id_by_ptr: map[^Input_Action]int,
 	contexts:       Context_Registry,
 	players:        [dynamic]Local_Player_Input,
-	action_state:   map[int]map[string]Input_Action_State,
 	// Backend writes events here; the resolver fans them onto player queues.
 	backend_drain:  queue.Queue(Raw_Input_Event),
 	frame_idx:      u64,
+}
+Input_Backend :: struct {
+	name: string,
+	// poll_event fills `out` with the next pending event; false when drained.
+	poll_event: proc(backend: ^Input_Backend, out: ^Raw_Input_Event) -> bool,
+	// query returns the latest raw value even when no event arrived this frame,
+	// so trigger edges still see a key held across frames.
+	query: proc(backend: ^Input_Backend, binding: Raw_Input_Binding) -> Input_Action_Value,
+	connected: proc(backend: ^Input_Backend, binding: Raw_Input_Binding) -> bool,
+	// set_relative_mouse enables pointer capture + relative motion for camera
+	// look. Optional; backends without a pointer return false.
+	set_relative_mouse: proc(backend: ^Input_Backend, enabled: bool) -> bool,
+	relative_mouse:     proc(backend: ^Input_Backend) -> bool,
+	shutdown: proc(backend: ^Input_Backend),
+}
+
+SDL3_Input_Backend :: struct {
+	using _: Input_Backend,
+	allocator: runtime.Allocator,
+	initialized: bool,
+}
+
+sdl3_input_backend_init :: proc(allocator := context.allocator) -> ^SDL3_Input_Backend {
+	b := new(SDL3_Input_Backend, allocator)
+	b.name        = "BF_SDL3_GPU.InputBackend"
+	b.allocator   = allocator
+	b.initialized = true
+	// Backend procs are wired by BF_SDL3_GPU at registration so this file stays
+	// SDL-import-free.
+	return b
+}
+
+sdl3_input_backend_shutdown :: proc(b: ^SDL3_Input_Backend) {
+	if b == nil do return
+	b.initialized = false
+	if b.shutdown != nil do b.shutdown(cast(^Input_Backend)b)
+	free(b, b.allocator)
+}
+
+raw_key :: proc(scancode: u32) -> Raw_Input_Binding {
+	return Raw_Input_Binding{source = .Keyboard_Key, id = scancode}
+}
+raw_mouse_button :: proc(button: u32) -> Raw_Input_Binding {
+	return Raw_Input_Binding{source = .Mouse_Button, id = button}
+}
+raw_mouse_axis :: proc(axis: u32, invert: bool = false) -> Raw_Input_Binding {
+	return Raw_Input_Binding{source = .Mouse_Axis, id = axis, invert = invert}
+}
+raw_gamepad_button :: proc(button: u32) -> Raw_Input_Binding {
+	return Raw_Input_Binding{source = .Gamepad_Button, id = button}
+}
+raw_gamepad_axis :: proc(axis: u32, invert: bool = false) -> Raw_Input_Binding {
+	return Raw_Input_Binding{source = .Gamepad_Axis, id = axis, invert = invert}
+}
+raw_gamepad_trigger :: proc(trigger: u32) -> Raw_Input_Binding {
+	return Raw_Input_Binding{source = .Gamepad_Trigger, id = trigger}
 }
