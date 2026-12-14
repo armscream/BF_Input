@@ -58,6 +58,34 @@ input_game_bind_key :: proc(name: cstring, scancode: u32) -> bool {
 	return true
 }
 
+// input_game_rebind_key creates the action if needed and repoints its single key
+// mapping. Unlike bind_key it succeeds for an action that already exists, so the
+// editor can change a held camera binding without recreating the action.
+input_game_rebind_key :: proc(name: cstring, scancode: u32) -> bool {
+	if !input_game_ensure() do return false
+	action, exists := MODULE_STATE_VALUE.runtime.action_by_name[string(name)]
+	if !exists {
+		return input_game_bind_key(name, scancode)
+	}
+	ctx := GAME_SERVICE_STATE.mapping_context
+	if ctx == nil do return false
+	for &mapping in ctx.mappings {
+		if mapping.action == action {
+			mapping.binding = raw_key(scancode)
+			return true
+		}
+	}
+	mapping := Input_Action_Mapping {
+		action  = action,
+		binding = raw_key(scancode),
+	}
+	mapping.modifiers = make([dynamic]Input_Modifier, 0, 1)
+	mapping.triggers = make([dynamic]Input_Trigger, 0, 1)
+	append(&mapping.triggers, Input_Trigger{kind = .Pressed})
+	append(&ctx.mappings, mapping)
+	return true
+}
+
 input_game_action_bool :: proc(name: cstring) -> bool {
 	if !GAME_SERVICE_STATE.ready do return false
 	state := input_get_action_state(GAME_SERVICE_STATE.player_index, string(name))
@@ -116,6 +144,7 @@ new_input_game_service :: proc() -> ^Core.Input_Service_ABI {
 	svc.mouse_delta = input_game_mouse_delta
 	svc.set_mouse_capture = input_game_set_mouse_capture
 	svc.mouse_captured = input_game_mouse_captured
+	svc.rebind_key = input_game_rebind_key
 	svc.instance = cast(rawptr)svc
 	return svc
 }
